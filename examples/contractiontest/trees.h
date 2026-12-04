@@ -120,6 +120,39 @@ Tree randomJoining(int n) {
     return t;
 }
 
+// random recursive splits biased toward unequal clades; for clades of size >= 4, both children have at least two tips
+Tree biasedRandomJoining(int n, double bias) {
+    Tree t(n);
+    std::vector<int> tips(n);
+    for (int i = 0; i < n; i++)
+        tips[i] = i;
+    std::shuffle(tips.begin(), tips.end(), gRng);
+    int next = n;
+    std::function<int(int, int)> build = [&](int lo, int hi) -> int {
+        const int count = hi - lo;
+        if (count == 1)
+            return tips[lo];
+        int leftCount;
+        if (count <= 3) {
+            leftCount = count == 2 ? 1 : 1 + uniformInt(2);
+        } else {
+            std::vector<double> weights(count - 3);
+            for (int left = 2; left <= count - 2; left++)
+                weights[left - 2] = std::pow(2.0 / std::min(left, count - left), bias);
+            std::discrete_distribution<int> split(weights.begin(), weights.end());
+            leftCount = split(gRng) + 2;
+        }
+        const int a = build(lo, lo + leftCount);
+        const int b = build(lo + leftCount, hi);
+        const int v = next++;
+        t.join(v, a, b);
+        return v;
+    };
+    t.root = build(0, n);
+    randomLengths(t, 0.05);
+    return t;
+}
+
 // constant-size coalescent with tips sampled uniformly over span (in units of the population size): ladder-like
 // trees for span >> 1, as in serially sampled viral phylodynamics
 Tree serialCoalescent(int n, double span) {
@@ -195,18 +228,20 @@ Tree flu(int n) {
     return t;
 }
 
-Tree makeTree(const std::string& shape, int n) {
+Tree makeTree(const std::string& shape, int n, double bias = 1.0) {
     if (shape == "balanced")
         return balanced(n);
     if (shape == "pectinate")
         return pectinate(n);
     if (shape == "random")
         return randomJoining(n);
+    if (shape == "biased-random")
+        return biasedRandomJoining(n, bias);
     if (shape == "serial")
         return serialCoalescent(n, 0.25 * n);
     if (shape == "flu")
         return flu(n);
-    fprintf(stderr, "unknown tree shape %s (balanced, pectinate, random, serial, flu)\n", shape.c_str());
+    fprintf(stderr, "unknown tree shape %s (balanced, pectinate, random, biased-random, serial, flu)\n", shape.c_str());
     exit(2);
 }
 

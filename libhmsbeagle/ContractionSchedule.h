@@ -109,8 +109,9 @@ struct Schedule {
  * matrix 1, child 2, matrix 2). minChain 0 only rakes (the level schedule by height); otherwise nodes are compressed
  * on chains of at least minChain nodes (1: every chain, as Miller and Reif). If minDepthLogRatio is positive,
  * compression is considered independently after each rake phase, only when the remaining dirty forest's maximum
- * depth divided by log2(its node count) meets the threshold. expand: fill in the removed nodes at the end; partial:
- * partial rake (above).
+ * depth divided by log2(its node count) meets the threshold. If maxCompressionsPerDepthSaved is positive, each phase's
+ * compression batch is accepted only when its compressed-node count divided by the reduction in remaining-forest
+ * depth is at most that value. expand: fill in the removed nodes at the end; partial: partial rake (above).
  * update returns false, with s empty, for a list contraction does not reorder: a degree-2 operation, a buffer written
  * twice or read by two operations, a buffer read before an operation of the list writes it, or a scale buffer written
  * twice or both written and read.
@@ -118,16 +119,19 @@ struct Schedule {
 class Scheduler {
 public:
     bool update(const int* ops, int count, int numOps, int minChain, Schedule& s, bool expand = true,
-                bool partial = false, double minDepthLogRatio = 0.0) {
+                bool partial = false, double minDepthLogRatio = 0.0,
+                double maxCompressionsPerDepthSaved = 0.0) {
         if (readList(ops, count, numOps)) {
             if (fMinChain != minChain || fExpand != expand || fPartial != partial ||
-                fMinDepthLogRatio != minDepthLogRatio || fShape != fLinks) {
+                fMinDepthLogRatio != minDepthLogRatio ||
+                fMaxCompressionsPerDepthSaved != maxCompressionsPerDepthSaved || fShape != fLinks) {
                 fShape = fLinks;
                 fMinChain = minChain;
                 fExpand = expand;
                 fPartial = partial;
                 fMinDepthLogRatio = minDepthLogRatio;
-                fValid = plan(count, minChain, minDepthLogRatio);
+                fMaxCompressionsPerDepthSaved = maxCompressionsPerDepthSaved;
+                fValid = plan(count, minChain, minDepthLogRatio, maxCompressionsPerDepthSaved);
                 fBuilds++;
             }
             if (fValid) {
@@ -174,6 +178,7 @@ private:
     std::vector<int> fShape;    // the links fPlan was built for
     int fMinChain = -1;
     double fMinDepthLogRatio = -1.0;
+    double fMaxCompressionsPerDepthSaved = 0.0;
     bool fExpand = true, fPartial = false;
     bool fValid = false;
     long fBuilds = 0;
@@ -278,11 +283,18 @@ private:
         }
     }
 
-    double activeDepthLogRatio(int activeCount) {
+    int activeDepth(bool bypassSelected = false) {
         int maxDepth = 0;
         for (int u : wActive) {
             if (wDone[u] || wRemoved[u])
                 continue;
+            if (bypassSelected && wSelected[u]) {
+                const int k = pending(u, 0) ? 0 : 1;
+                const int v = wChild[2 * u + k];
+                wDepth[u] = v >= 0 && !wDone[v] && !wRemoved[v] ? wDepth[v] : 0;
+                maxDepth = std::max(maxDepth, wDepth[u]);
+                continue;
+            }
             int depth = 1;
             for (int k = 0; k < 2; k++) {
                 const int v = wChild[2 * u + k];
@@ -292,11 +304,15 @@ private:
             wDepth[u] = depth;
             maxDepth = std::max(maxDepth, depth);
         }
-        return maxDepth / std::log2((double) std::max(activeCount, 2));
+        return maxDepth;
+    }
+
+    double activeDepthLogRatio(int activeCount) {
+        return activeDepth() / std::log2((double) std::max(activeCount, 2));
     }
 
     // the schedule of a forest of count operations with links fShape, as steps over positions in the list
-    bool plan(int count, int minChain, double minDepthLogRatio) {
+    bool plan(int count, int minChain, double minDepthLogRatio, double maxCompressionsPerDepthSaved) {
         const bool partial = fPartial, expandRemoved = fExpand;
         fPlan.clear();
         fPhaseStart.clear();
@@ -398,9 +414,32 @@ private:
             closePhase(begin);
             begin = (int) fPlan.size();
 
-            if (minChain > 0 && remaining > 0 &&
-                (minDepthLogRatio <= 0.0 || activeDepthLogRatio(remaining) >= minDepthLogRatio))
-                compress(minChain, remaining);
+            if (minChain > 0 && remaining > 0) {
+                int depthBefore = -1;
+                bool eligible = true;
+                if (minDepthLogRatio > 0.0 || maxCompressionsPerDepthSaved > 0.0) {
+                    depthBefore = activeDepth();
+                    if (minDepthLogRatio > 0.0)
+                        eligible = depthBefore / std::log2((double) std::max(remaining, 2)) >= minDepthLogRatio;
+                }
+                if (eligible) {
+                    selectCompression(minChain);
+                    int selected = 0;
+                    for (int u : wActive)
+                        selected += wSelected[u] != 0;
+                    bool worthwhile = selected > 0;
+                    if (worthwhile && maxCompressionsPerDepthSaved > 0.0) {
+                        if (depthBefore < 0)
+                            depthBefore = activeDepth();
+                        const int depthAfter = activeDepth(true);
+                        const int depthSaved = depthBefore - depthAfter;
+                        worthwhile = depthSaved > 0 &&
+                            selected / (double) depthSaved <= maxCompressionsPerDepthSaved;
+                    }
+                    if (worthwhile)
+                        compress(remaining);
+                }
+            }
             fRounds++;
         }
         closePhase(begin);
@@ -413,11 +452,8 @@ private:
         return true;
     }
 
-    // compress: remove alternate nodes of each chain of at least minChain nodes that have one complete and one pending
-    // child, skipping a node whose pending child completes in the next rake anyway. Operations are in post-order, so a
-    // node's current parent has a larger index: going from the last to the first visits each parent before its child,
-    // and from the first to the last each child before its parent.
-    void compress(int minChain, int& remaining) {
+    // Select alternate nodes on eligible chains, skipping a node whose pending child completes in the next rake anyway.
+    void selectCompression(int minChain) {
         size_t kept = 0;
         for (int u : wActive)
             if (!wDone[u] && !wRemoved[u])
@@ -446,6 +482,10 @@ private:
             if (wCandidate[u] && wAbove[u] + wBelow[u] + 1 >= minChain && !wSelected[wParent[u]])
                 wSelected[u] = 1;
         }
+    }
+
+    // Apply the selected compressions. Operations are in post-order, so parents precede children in reverse iteration.
+    void compress(int& remaining) {
         for (int x = (int) wActive.size() - 1; x >= 0; x--) {
             const int m = wActive[x];
             if (!wSelected[m])
@@ -545,9 +585,11 @@ private:
 
 // one list, scheduled once
 inline bool buildSchedule(const int* ops, int count, int numOps, int minChain, Schedule& s, bool expand = true,
-                          bool partial = false, double minDepthLogRatio = 0.0) {
+                          bool partial = false, double minDepthLogRatio = 0.0,
+                          double maxCompressionsPerDepthSaved = 0.0) {
     Scheduler scheduler;
-    return scheduler.update(ops, count, numOps, minChain, s, expand, partial, minDepthLogRatio);
+    return scheduler.update(ops, count, numOps, minChain, s, expand, partial, minDepthLogRatio,
+                            maxCompressionsPerDepthSaved);
 }
 
 } // namespace contraction

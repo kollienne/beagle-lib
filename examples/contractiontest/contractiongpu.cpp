@@ -30,8 +30,10 @@
  *
  * Options: --n N (repeatable), --patterns P (repeatable), --categories C, --states S (default 4), --reps R,
  * --min-chain K, --min-depth-log-ratio R (default 0; gate compression independently per phase using the remaining
- * dirty-forest depth/log2(node count)),
- * --expand 0|1 (default 1), --partial 0|1 (default 0), --seed X.
+ * dirty-forest depth/log2(node count)), --max-compressions-per-phase-saved R (default 0; gate each compression phase
+ * by compressed nodes / active-forest depth saved),
+ * --expand 0|1 (default 1), --partial 0|1 (default 0), --seed X. Shapes: --balanced, --pectinate, --random,
+ * --biased-random [--bias X (default 1; larger values favor more unequal splits)], --serial.
  */
 
 #define CL_SILENCE_DEPRECATION
@@ -61,6 +63,8 @@ struct GpuOptions {
     int reps = 10;
     int minChain = 8;
     double minDepthLogRatio = 0.0;
+    double maxCompressionsPerPhaseSaved = 0.0;
+    double bias = 1.0;
     bool expand = true;
     bool partial = false;
     int patternsPerGroup = 4;   // kernelContractFused
@@ -400,7 +404,7 @@ int gFailures = 0;
 
 void runTree(Gpu& gpu, const std::string& shape, int n, int P) {
     const int C = gGpu.categories;
-    Tree t = makeTree(shape, n);
+    Tree t = makeTree(shape, n, gGpu.bias);
     Model m(gGpu.states, C);
     Problem pr{t, P, C};
     std::vector<std::vector<int> > tips(n, std::vector<int>(P));
@@ -456,7 +460,11 @@ void runTree(Gpu& gpu, const std::string& shape, int n, int P) {
         const double effectiveDepthLogRatio =
             levels.phaseCount() / std::log2((double) std::max(count, 2));
         beagle::contraction::buildSchedule(ops.data(), count, BEAGLE_OP_COUNT, gGpu.minChain, contract, gGpu.expand,
-                                           gGpu.partial, gGpu.minDepthLogRatio);
+                                           gGpu.partial, gGpu.minDepthLogRatio,
+                                           gGpu.maxCompressionsPerPhaseSaved);
+        const int phaseSavings = levels.phaseCount() - contract.phaseCount();
+        const double compressionsPerPhaseSaved = phaseSavings > 0 ?
+            contract.compressCount / (double) phaseSavings : 0.0;
         std::vector<char> removed(count, 0);
         for (int u : contract.removed)
             removed[u] = 1;
@@ -485,9 +493,15 @@ void runTree(Gpu& gpu, const std::string& shape, int n, int P) {
             }
             ok = ok && good;
         }
-        printf(" %7zu %9.1f | %6zu %9.1f | %6zu %6d %9.1f | %9.1f %9.1f | %6.2fx %6.2fx %6.2fx %s\n",
+        char compressionRatio[24];
+        if (phaseSavings > 0)
+            snprintf(compressionRatio, sizeof(compressionRatio), "%.1f", compressionsPerPhaseSaved);
+        else
+            snprintf(compressionRatio, sizeof(compressionRatio), "n/a");
+        printf(" %7zu %9.1f | %6zu %9.1f | %6zu %6d %6d %8s %9.1f | %9.1f %9.1f | %6.2fx %6.2fx %6.2fx %s\n",
                plans[0].phaseStart.size() - 1, times[0], plans[1].phaseStart.size() - 1, times[1],
-               plans[2].phaseStart.size() - 1, contract.compressCount, times[2], times[3], times[4],
+               plans[2].phaseStart.size() - 1, contract.compressCount, phaseSavings,
+               compressionRatio, times[2], times[3], times[4],
                times[0] / times[2], times[1] / times[2], std::min(times[1], times[2]) / std::min(times[3], times[4]),
                ok ? "ok" : "FAIL");
         fflush(stdout);
@@ -524,6 +538,10 @@ int main(int argc, char** argv) {
             gGpu.minChain = atoi(next());
         else if (a == "--min-depth-log-ratio")
             gGpu.minDepthLogRatio = atof(next());
+        else if (a == "--max-compressions-per-phase-saved")
+            gGpu.maxCompressionsPerPhaseSaved = atof(next());
+        else if (a == "--bias")
+            gGpu.bias = atof(next());
         else if (a == "--expand")
             gGpu.expand = atoi(next()) != 0;
         else if (a == "--partial")
@@ -540,6 +558,8 @@ int main(int argc, char** argv) {
             shapes = {"balanced"};
         else if (a == "--random")
             shapes = {"random"};
+        else if (a == "--biased-random")
+            shapes = {"biased-random"};
         else if (a == "--serial")
             shapes = {"serial"};
         else if (a == "--pectinate")
@@ -557,6 +577,14 @@ int main(int argc, char** argv) {
         fprintf(stderr, "--min-depth-log-ratio must be finite and nonnegative\n");
         return 2;
     }
+    if (!std::isfinite(gGpu.maxCompressionsPerPhaseSaved) || gGpu.maxCompressionsPerPhaseSaved < 0) {
+        fprintf(stderr, "--max-compressions-per-phase-saved must be finite and nonnegative\n");
+        return 2;
+    }
+    if (!std::isfinite(gGpu.bias) || gGpu.bias < 0) {
+        fprintf(stderr, "--bias must be finite and nonnegative\n");
+        return 2;
+    }
     if (gGpu.n.empty())
         gGpu.n = {100, 1000};
     if (gGpu.patterns.empty())
@@ -566,14 +594,14 @@ int main(int argc, char** argv) {
     gpu.init(gGpu.kernels);
     printf("%s, OpenCL single precision, S %d, C %d, scale writes at every node; minimum wall time (us) per "
            "updatePartials over %d calls; contraction with minimum chain %d, per-phase depth/log2(node count) "
-           "threshold %.2f, "
-           "expand %d, partial %d. "
+           "threshold %.2f, max compressions/active-depth saved %.1f (0 disables), "
+           "expand %d, partial %d, biased-random bias %.2f. "
            "speedup = per-op / contract and "
            "levels / contract.\n\n", gpu.name.c_str(), gGpu.states, gGpu.categories, gGpu.reps, gGpu.minChain,
-           gGpu.minDepthLogRatio, gGpu.expand, gGpu.partial);
-    printf("%-9s %6s %6s %8s %8s %-4s %6s | %7s %9s | %6s %9s | %6s %6s %9s | %9s %9s | %7s %7s %7s\n",
+           gGpu.minDepthLogRatio, gGpu.maxCompressionsPerPhaseSaved, gGpu.expand, gGpu.partial, gGpu.bias);
+    printf("%-9s %6s %6s %8s %8s %-4s %6s | %7s %9s | %6s %9s | %6s %6s %6s %8s %9s | %9s %9s | %7s %7s %7s\n",
            "shape", "n", "P", "start-ratio", "eff-start", "what", "ops", "per-op", "time", "levels", "time",
-           "phases", "compr", "time", "lvl-F", "contr-F", "vs op", "vs lvl", "F gain");
+           "phases", "compr", "dPhase", "comp/dPhase", "time", "lvl-F", "contr-F", "vs op", "vs lvl", "F gain");
     for (int P : gGpu.patterns)
         for (int n : gGpu.n)
             for (const char* shape : shapes)
