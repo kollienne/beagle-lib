@@ -41,6 +41,7 @@
 #define __BEAGLE_CONTRACTION_SCHEDULE_H__
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <vector>
 
@@ -100,14 +101,16 @@ struct Schedule {
 /*
  * Schedules the operation lists of successive updatePartials calls. Construct one per instance and call update on every
  * call: it validates the list, and rebuilds the schedule only when the shape of the dirty forest differs from the
- * previous call's (which operation reads which operation's result, in which child slot). BEAST flips the buffers an
- * operation writes from call to call, which changes every index and not the shape; the steps are bound to the list's
- * own buffer indices on every call.
+ * previous call's (which operation reads which operation's result, in which child slot) or the scheduling options.
+ * BEAST flips the buffers an operation writes from call to call, which changes every index and not the shape; the
+ * steps are bound to the list's own buffer indices on every call.
  *
  * ops holds count operations of numOps ints each (BEAGLE_OP_COUNT layout: parent, write scale, read scale, child 1,
  * matrix 1, child 2, matrix 2). minChain 0 only rakes (the level schedule by height); otherwise nodes are compressed
- * on chains of at least minChain nodes (1: every chain, as Miller and Reif). expand: fill in the removed nodes at the
- * end; partial: partial rake (above).
+ * on chains of at least minChain nodes (1: every chain, as Miller and Reif). If minDepthLogRatio is positive,
+ * compression is considered independently after each rake phase, only when the remaining dirty forest's maximum
+ * depth divided by log2(its node count) meets the threshold. expand: fill in the removed nodes at the end; partial:
+ * partial rake (above).
  * update returns false, with s empty, for a list contraction does not reorder: a degree-2 operation, a buffer written
  * twice or read by two operations, a buffer read before an operation of the list writes it, or a scale buffer written
  * twice or both written and read.
@@ -115,14 +118,16 @@ struct Schedule {
 class Scheduler {
 public:
     bool update(const int* ops, int count, int numOps, int minChain, Schedule& s, bool expand = true,
-                bool partial = false) {
+                bool partial = false, double minDepthLogRatio = 0.0) {
         if (readList(ops, count, numOps)) {
-            if (fMinChain != minChain || fExpand != expand || fPartial != partial || fShape != fLinks) {
+            if (fMinChain != minChain || fExpand != expand || fPartial != partial ||
+                fMinDepthLogRatio != minDepthLogRatio || fShape != fLinks) {
                 fShape = fLinks;
                 fMinChain = minChain;
                 fExpand = expand;
                 fPartial = partial;
-                fValid = plan(count, minChain);
+                fMinDepthLogRatio = minDepthLogRatio;
+                fValid = plan(count, minChain, minDepthLogRatio);
                 fBuilds++;
             }
             if (fValid) {
@@ -168,6 +173,7 @@ private:
     std::vector<int> fLinks;    // per operation and child slot: the operation that computes the child, or -1 (clean)
     std::vector<int> fShape;    // the links fPlan was built for
     int fMinChain = -1;
+    double fMinDepthLogRatio = -1.0;
     bool fExpand = true, fPartial = false;
     bool fValid = false;
     long fBuilds = 0;
@@ -178,7 +184,8 @@ private:
     int fSlots = 0, fCompress = 0, fHalves = 0, fRounds = 0;
 
     // working storage, kept between builds
-    std::vector<int> wChild, wParent, wSlot, wPending, wAbove, wBelow, wFree, wRelease, wReady, wNextReady, wActive;
+    std::vector<int> wChild, wParent, wSlot, wPending, wAbove, wBelow, wDepth, wFree, wRelease, wReady, wNextReady,
+        wActive;
     std::vector<PlanEdge> wEdge;
     std::vector<char> wDone, wRemoved, wSelected, wCandidate, wFolded;   // wFolded: per child slot (partial rake)
     std::vector<PlanStep> wExpand;
@@ -271,8 +278,25 @@ private:
         }
     }
 
+    double activeDepthLogRatio(int activeCount) {
+        int maxDepth = 0;
+        for (int u : wActive) {
+            if (wDone[u] || wRemoved[u])
+                continue;
+            int depth = 1;
+            for (int k = 0; k < 2; k++) {
+                const int v = wChild[2 * u + k];
+                if (v >= 0 && !wDone[v] && !wRemoved[v])
+                    depth = std::max(depth, wDepth[v] + 1);
+            }
+            wDepth[u] = depth;
+            maxDepth = std::max(maxDepth, depth);
+        }
+        return maxDepth / std::log2((double) std::max(activeCount, 2));
+    }
+
     // the schedule of a forest of count operations with links fShape, as steps over positions in the list
-    bool plan(int count, int minChain) {
+    bool plan(int count, int minChain, double minDepthLogRatio) {
         const bool partial = fPartial, expandRemoved = fExpand;
         fPlan.clear();
         fPhaseStart.clear();
@@ -287,6 +311,7 @@ private:
         wSelected.assign(count, 0);
         wCandidate.assign(count, 0);
         wFolded.assign(2 * (size_t) count, 0);
+        wDepth.assign(count, 0);
         wPending.resize(count);   // dirty children not yet complete
         wAbove.resize(count);
         wBelow.resize(count);
@@ -373,7 +398,8 @@ private:
             closePhase(begin);
             begin = (int) fPlan.size();
 
-            if (minChain > 0 && remaining > 0)
+            if (minChain > 0 && remaining > 0 &&
+                (minDepthLogRatio <= 0.0 || activeDepthLogRatio(remaining) >= minDepthLogRatio))
                 compress(minChain, remaining);
             fRounds++;
         }
@@ -519,9 +545,9 @@ private:
 
 // one list, scheduled once
 inline bool buildSchedule(const int* ops, int count, int numOps, int minChain, Schedule& s, bool expand = true,
-                          bool partial = false) {
+                          bool partial = false, double minDepthLogRatio = 0.0) {
     Scheduler scheduler;
-    return scheduler.update(ops, count, numOps, minChain, s, expand, partial);
+    return scheduler.update(ops, count, numOps, minChain, s, expand, partial, minDepthLogRatio);
 }
 
 } // namespace contraction

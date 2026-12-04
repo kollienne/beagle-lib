@@ -29,7 +29,9 @@
  *   ./contractiongpu --kernels <beagle-lib>/libhmsbeagle/GPU/kernels/kernelsContraction.cu
  *
  * Options: --n N (repeatable), --patterns P (repeatable), --categories C, --states S (default 4), --reps R,
- * --min-chain K, --expand 0|1 (default 1), --seed X.
+ * --min-chain K, --min-depth-log-ratio R (default 0; gate compression independently per phase using the remaining
+ * dirty-forest depth/log2(node count)),
+ * --expand 0|1 (default 1), --partial 0|1 (default 0), --seed X.
  */
 
 #define CL_SILENCE_DEPRECATION
@@ -40,6 +42,7 @@
 #endif
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -57,7 +60,9 @@ struct GpuOptions {
     int categories = 4;
     int reps = 10;
     int minChain = 8;
+    double minDepthLogRatio = 0.0;
     bool expand = true;
+    bool partial = false;
     int patternsPerGroup = 4;   // kernelContractFused
     int groupSize = 128;        // kernelContractFused work-items per group
     unsigned seed = 1234;
@@ -152,15 +157,17 @@ void encodeInput(const Problem& pr, const beagle::contraction::Input& in, int* r
     const bool tip = in.buffer < pr.t.n;
     r[0] = tip ? in.buffer * pr.P : pr.partialsOffset(in.buffer);
     r[1] = tip ? 1 : 0;
+    const bool identity = in.edge.kind == beagle::contraction::EDGE_IDENTITY;
     const bool composite = in.edge.kind == beagle::contraction::EDGE_COMPOSITE;
-    r[2] = composite ? pr.compositeOffset(in.edge.index) : pr.matrixOffset(in.edge.index);
-    r[3] = composite ? 1 : 0;
+    r[2] = identity ? 0 : composite ? pr.compositeOffset(in.edge.index) : pr.matrixOffset(in.edge.index);
+    r[3] = identity ? 2 : composite ? 1 : 0;
 }
 
 void encodeStep(const Problem& pr, const beagle::contraction::Step& st, std::vector<int>& records) {
     int r[16] = {0};
     r[0] = st.kind;
-    r[1] = st.kind == beagle::contraction::STEP_NODE ? pr.partialsOffset(st.dest) : pr.compositeOffset(st.dest);
+    r[1] = st.kind == beagle::contraction::STEP_COMPRESS ? pr.compositeOffset(st.dest) :
+                                                           pr.partialsOffset(st.dest);
     r[2] = st.scaleMode;
     r[3] = st.scaleMode != beagle::contraction::SCALE_NONE ? pr.scaleOffset(st.scaleIndex) : 0;
     encodeInput(pr, st.child[0], r + 4);
@@ -411,6 +418,7 @@ void runTree(Gpu& gpu, const std::string& shape, int n, int P) {
             deepest = v;
         }
     }
+    const double depthLogRatio = depth / std::log2((double) std::max(n, 2));
     const std::vector<int> path = pathToRoot(t, deepest);
     const Reference ref = reference(pr, m, tips, all);
 
@@ -442,8 +450,13 @@ void runTree(Gpu& gpu, const std::string& shape, int n, int P) {
         const std::vector<int> ops = operationsFor(t, nodes, 1);
         const int count = (int) nodes.size();
         beagle::contraction::Schedule levels, contract;
-        beagle::contraction::buildSchedule(ops.data(), count, BEAGLE_OP_COUNT, 0, levels);
-        beagle::contraction::buildSchedule(ops.data(), count, BEAGLE_OP_COUNT, gGpu.minChain, contract, gGpu.expand);
+        beagle::contraction::buildSchedule(ops.data(), count, BEAGLE_OP_COUNT, 0, levels, gGpu.expand,
+                                           gGpu.partial);
+        // The level schedule's phase count is the depth of this update's dirty-operation forest.
+        const double effectiveDepthLogRatio =
+            levels.phaseCount() / std::log2((double) std::max(count, 2));
+        beagle::contraction::buildSchedule(ops.data(), count, BEAGLE_OP_COUNT, gGpu.minChain, contract, gGpu.expand,
+                                           gGpu.partial, gGpu.minDepthLogRatio);
         std::vector<char> removed(count, 0);
         for (int u : contract.removed)
             removed[u] = 1;
@@ -453,7 +466,8 @@ void runTree(Gpu& gpu, const std::string& shape, int n, int P) {
                 contractNodes.push_back(nodes[u]);
         const Plan plans[3] = {planPerOp(pr, ops, count), planFromSchedule(pr, levels),
                                planFromSchedule(pr, contract)};
-        printf("%-9s %6d %6d %-4s %6d |", shape.c_str(), n, P, which == 0 ? "full" : "path", count);
+        printf("%-9s %6d %6d %8.2f %8.2f %-4s %6d |", shape.c_str(), n, P, depthLogRatio,
+               effectiveDepthLogRatio, which == 0 ? "full" : "path", count);
         double times[5];
         bool ok = true;
         for (int x = 0; x < 5; x++) {
@@ -508,8 +522,12 @@ int main(int argc, char** argv) {
             gGpu.reps = atoi(next());
         else if (a == "--min-chain")
             gGpu.minChain = atoi(next());
+        else if (a == "--min-depth-log-ratio")
+            gGpu.minDepthLogRatio = atof(next());
         else if (a == "--expand")
             gGpu.expand = atoi(next()) != 0;
+        else if (a == "--partial")
+            gGpu.partial = atoi(next()) != 0;
         else if (a == "--patterns-per-group")
             gGpu.patternsPerGroup = atoi(next());
         else if (a == "--group-size")
@@ -535,6 +553,10 @@ int main(int argc, char** argv) {
         fprintf(stderr, "--states must be positive\n");
         return 2;
     }
+    if (!std::isfinite(gGpu.minDepthLogRatio) || gGpu.minDepthLogRatio < 0) {
+        fprintf(stderr, "--min-depth-log-ratio must be finite and nonnegative\n");
+        return 2;
+    }
     if (gGpu.n.empty())
         gGpu.n = {100, 1000};
     if (gGpu.patterns.empty())
@@ -543,12 +565,15 @@ int main(int argc, char** argv) {
     Gpu gpu;
     gpu.init(gGpu.kernels);
     printf("%s, OpenCL single precision, S %d, C %d, scale writes at every node; minimum wall time (us) per "
-           "updatePartials over %d calls; contraction with minimum chain %d, expand %d. speedup = per-op / contract and "
+           "updatePartials over %d calls; contraction with minimum chain %d, per-phase depth/log2(node count) "
+           "threshold %.2f, "
+           "expand %d, partial %d. "
+           "speedup = per-op / contract and "
            "levels / contract.\n\n", gpu.name.c_str(), gGpu.states, gGpu.categories, gGpu.reps, gGpu.minChain,
-           gGpu.expand);
-    printf("%-9s %6s %6s %-4s %6s | %7s %9s | %6s %9s | %6s %6s %9s | %9s %9s | %7s %7s %7s\n", "shape", "n", "P",
-           "what", "ops", "per-op", "time", "levels", "time", "phases", "compr", "time", "lvl-F", "contr-F", "vs op",
-           "vs lvl", "F gain");
+           gGpu.minDepthLogRatio, gGpu.expand, gGpu.partial);
+    printf("%-9s %6s %6s %8s %8s %-4s %6s | %7s %9s | %6s %9s | %6s %6s %9s | %9s %9s | %7s %7s %7s\n",
+           "shape", "n", "P", "start-ratio", "eff-start", "what", "ops", "per-op", "time", "levels", "time",
+           "phases", "compr", "time", "lvl-F", "contr-F", "vs op", "vs lvl", "F gain");
     for (int P : gGpu.patterns)
         for (int n : gGpu.n)
             for (const char* shape : shapes)
