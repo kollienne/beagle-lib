@@ -243,7 +243,7 @@ struct Model {
             f /= sum;
             sq += f * f;
         }
-        beta = 1.0 / (1.0 - sq);
+        beta = states == 1 ? 0.0 : 1.0 / (1.0 - sq);
         double mean = 0;
         for (int c2 = 0; c2 < c; c2++)
             mean += (rates[c2] = 0.2 + 2.0 * c2 + uniform());

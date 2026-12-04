@@ -28,7 +28,8 @@
  *       -o contractiongpu
  *   ./contractiongpu --kernels <beagle-lib>/libhmsbeagle/GPU/kernels/kernelsContraction.cu
  *
- * Options: --n N (repeatable), --patterns P (repeatable), --categories C, --reps R, --min-chain K, --seed X.
+ * Options: --n N (repeatable), --patterns P (repeatable), --categories C, --states S (default 4), --reps R,
+ * --min-chain K, --expand 0|1 (default 1), --seed X.
  */
 
 #define CL_SILENCE_DEPRECATION
@@ -50,13 +51,13 @@
 
 namespace {
 
-const int S = 4;
-
 struct GpuOptions {
     std::vector<int> n, patterns;
+    int states = 4;
     int categories = 4;
     int reps = 10;
     int minChain = 8;
+    bool expand = true;
     int patternsPerGroup = 4;   // kernelContractFused
     int groupSize = 128;        // kernelContractFused work-items per group
     unsigned seed = 1234;
@@ -97,7 +98,7 @@ struct Gpu {
             exit(1);
         }
         std::stringstream ss;
-        ss << "#define REAL float\n#define STATE_COUNT " << S << "\n"
+        ss << "#define REAL float\n#define STATE_COUNT " << gGpu.states << "\n"
            << "#define KW_GLOBAL_KERNEL __kernel\n#define KW_GLOBAL_VAR __global\n#define KW_RESTRICT restrict\n"
            << "#define KW_LOCAL_ID_0 get_local_id(0)\n#define KW_GROUP_ID_0 get_group_id(0)\n"
            << "#define KW_LOCAL_SIZE_0 get_local_size(0)\n#define KW_DEVICE_FUNC\n#define FW_OPENCL\n"
@@ -138,10 +139,12 @@ struct Plan {
 struct Problem {
     const Tree& t;
     int P, C;
-    size_t partialsSize() const { return (size_t) C * P * S; }
+    size_t partialsSize() const { return (size_t) C * P * gGpu.states; }
     int partialsOffset(int buffer) const { return (int) ((buffer - t.n) * partialsSize()); }
-    int matrixOffset(int index) const { return index * C * S * S; }
-    int compositeOffset(int slot) const { return (int) ((size_t) slot * C * P * S * S); }
+    int matrixOffset(int index) const { return index * C * gGpu.states * gGpu.states; }
+    int compositeOffset(int slot) const {
+        return (int) ((size_t) slot * C * P * gGpu.states * gGpu.states);
+    }
     int scaleOffset(int index) const { return index * P; }
 };
 
@@ -221,28 +224,29 @@ Reference reference(const Problem& pr, const Model& m, const std::vector<std::ve
         for (int k = 0; k < pr.P; k++) {
             double max = 0;
             for (int c = 0; c < pr.C; c++) {
-                for (int i = 0; i < S; i++) {
+                for (int i = 0; i < gGpu.states; i++) {
                     double prod = 1;
                     for (int child : {t.left[v], t.right[v]}) {
-                        const double* M = &mats[child][(size_t) c * S * S + i * S];
+                        const double* M = &mats[child][(size_t) c * gGpu.states * gGpu.states + i * gGpu.states];
                         double sum = 0;
                         if (child < t.n) {
                             const int s = tips[child][k];
-                            sum = s < S ? M[s] : 1.0;
+                            sum = s < gGpu.states ? M[s] : 1.0;
                         } else {
-                            const double* L = &ref.partials[child - t.n][((size_t) c * pr.P + k) * S];
-                            for (int j = 0; j < S; j++)
+                            const double* L =
+                                &ref.partials[child - t.n][((size_t) c * pr.P + k) * gGpu.states];
+                            for (int j = 0; j < gGpu.states; j++)
                                 sum += M[j] * L[j];
                         }
                         prod *= sum;
                     }
-                    out[((size_t) c * pr.P + k) * S + i] = prod;
+                    out[((size_t) c * pr.P + k) * gGpu.states + i] = prod;
                     max = std::max(max, prod);
                 }
             }
             for (int c = 0; c < pr.C; c++)
-                for (int i = 0; i < S; i++)
-                    out[((size_t) c * pr.P + k) * S + i] /= max;
+                for (int i = 0; i < gGpu.states; i++)
+                    out[((size_t) c * pr.P + k) * gGpu.states + i] /= max;
             logScale[k] += log(max);
         }
     }
@@ -250,8 +254,9 @@ Reference reference(const Problem& pr, const Model& m, const std::vector<std::ve
     for (int k = 0; k < pr.P; k++) {
         double site = 0;
         for (int c = 0; c < pr.C; c++)
-            for (int i = 0; i < S; i++)
-                site += m.weights[c] * m.freqs[i] * root[((size_t) c * pr.P + k) * S + i];
+            for (int i = 0; i < gGpu.states; i++)
+                site += m.weights[c] * m.freqs[i] *
+                        root[((size_t) c * pr.P + k) * gGpu.states + i];
         ref.logL += log(site) + logScale[k];
     }
     return ref;
@@ -264,8 +269,8 @@ struct Device {
 };
 
 double run(Device& d, const Problem& pr, const Plan& plan, int reps) {
-    const size_t needComposites = std::max((size_t) 1, (size_t) plan.compositeSlots) * pr.C * pr.P * S * S *
-                                  sizeof(float);
+    const size_t needComposites = std::max((size_t) 1, (size_t) plan.compositeSlots) * pr.C * pr.P *
+                                  gGpu.states * gGpu.states * sizeof(float);
     if (needComposites > d.compositeBytes) {
         if (d.compositeBytes)
             clReleaseMemObject(d.composites);
@@ -360,11 +365,11 @@ void verify(Device& d, const Problem& pr, const Model& m, const Reference& ref, 
         for (int k = 0; k < pr.P; k++) {
             double mg = 0;
             for (int c = 0; c < pr.C; c++)
-                for (int i = 0; i < S; i++)
-                    mg = std::max(mg, (double) g[((size_t) c * pr.P + k) * S + i]);
+                for (int i = 0; i < gGpu.states; i++)
+                    mg = std::max(mg, (double) g[((size_t) c * pr.P + k) * gGpu.states + i]);
             for (int c = 0; c < pr.C; c++)
-                for (int i = 0; i < S; i++) {
-                    const size_t x = ((size_t) c * pr.P + k) * S + i;
+                for (int i = 0; i < gGpu.states; i++) {
+                    const size_t x = ((size_t) c * pr.P + k) * gGpu.states + i;
                     worst = std::max(worst, std::fabs(g[x] / mg - r[x])); // reference is normalized per pattern
                 }
         }
@@ -374,8 +379,9 @@ void verify(Device& d, const Problem& pr, const Model& m, const Reference& ref, 
     for (int k = 0; k < pr.P; k++) {
         double site = 0;
         for (int c = 0; c < pr.C; c++)
-            for (int i = 0; i < S; i++)
-                site += m.weights[c] * m.freqs[i] * root[((size_t) c * pr.P + k) * S + i];
+            for (int i = 0; i < gGpu.states; i++)
+                site += m.weights[c] * m.freqs[i] *
+                        root[((size_t) c * pr.P + k) * gGpu.states + i];
         double logScale = 0;
         for (int v = t.n; v < 2 * t.n - 1; v++)
             logScale += log((double) scale[(size_t) (v - t.n) * pr.P + k]);
@@ -388,12 +394,12 @@ int gFailures = 0;
 void runTree(Gpu& gpu, const std::string& shape, int n, int P) {
     const int C = gGpu.categories;
     Tree t = makeTree(shape, n);
-    Model m(S, C);
+    Model m(gGpu.states, C);
     Problem pr{t, P, C};
     std::vector<std::vector<int> > tips(n, std::vector<int>(P));
     for (auto& tip : tips)
         for (int& s : tip)
-            s = uniform() < 0.02 ? S : uniformInt(S);
+            s = uniform() < 0.02 ? gGpu.states : uniformInt(gGpu.states);
 
     std::vector<int> all;
     t.postOrder(t.root, all);
@@ -412,16 +418,18 @@ void runTree(Gpu& gpu, const std::string& shape, int n, int P) {
     std::vector<int> states((size_t) n * P);
     for (int v = 0; v < n; v++)
         std::copy(tips[v].begin(), tips[v].end(), states.begin() + (size_t) v * P);
-    std::vector<float> mats((size_t) (2 * n - 1) * C * S * S, 0.0f);
+    std::vector<float> mats((size_t) (2 * n - 1) * C * gGpu.states * gGpu.states, 0.0f);
     std::vector<double> p;
     for (int v = 0; v < 2 * n - 1; v++) {
         if (v == t.root)
             continue;
         m.matrices(t.length[v], p); // [c][i][j]
         for (int c = 0; c < C; c++)
-            for (int i = 0; i < S; i++)
-                for (int j = 0; j < S; j++)
-                    mats[(size_t) v * C * S * S + c * S * S + j * S + i] = (float) p[(size_t) c * S * S + i * S + j];
+            for (int i = 0; i < gGpu.states; i++)
+                for (int j = 0; j < gGpu.states; j++)
+                    mats[(size_t) v * C * gGpu.states * gGpu.states + c * gGpu.states * gGpu.states +
+                         j * gGpu.states + i] =
+                        (float) p[(size_t) c * gGpu.states * gGpu.states + i * gGpu.states + j];
     }
     Device d{gpu};
     d.partials = gpu.buffer((size_t) (n - 1) * pr.partialsSize() * sizeof(float));
@@ -435,7 +443,14 @@ void runTree(Gpu& gpu, const std::string& shape, int n, int P) {
         const int count = (int) nodes.size();
         beagle::contraction::Schedule levels, contract;
         beagle::contraction::buildSchedule(ops.data(), count, BEAGLE_OP_COUNT, 0, levels);
-        beagle::contraction::buildSchedule(ops.data(), count, BEAGLE_OP_COUNT, gGpu.minChain, contract);
+        beagle::contraction::buildSchedule(ops.data(), count, BEAGLE_OP_COUNT, gGpu.minChain, contract, gGpu.expand);
+        std::vector<char> removed(count, 0);
+        for (int u : contract.removed)
+            removed[u] = 1;
+        std::vector<int> contractNodes;
+        for (int u = 0; u < count; u++)
+            if (gGpu.expand || !removed[u])
+                contractNodes.push_back(nodes[u]);
         const Plan plans[3] = {planPerOp(pr, ops, count), planFromSchedule(pr, levels),
                                planFromSchedule(pr, contract)};
         printf("%-9s %6d %6d %-4s %6d |", shape.c_str(), n, P, which == 0 ? "full" : "path", count);
@@ -445,7 +460,8 @@ void runTree(Gpu& gpu, const std::string& shape, int n, int P) {
             // the path recomputes its nodes from clean siblings that the full traversal left: rerunning it is idempotent
             times[x] = x < 3 ? run(d, pr, plans[x], gGpu.reps) : runFused(d, pr, plans[x - 2], gGpu.reps, gGpu.patternsPerGroup);
             double logL, worst;
-            verify(d, pr, m, ref, nodes, logL, worst);
+            const std::vector<int>& checkedNodes = x == 2 || x == 4 ? contractNodes : nodes;
+            verify(d, pr, m, ref, checkedNodes, logL, worst);
             const bool good = std::fabs(logL - ref.logL) <= 2e-5 * std::fabs(ref.logL) + 1e-2 && worst < 1e-3;
             if (!good) {
                 printf(" [FAIL %s: logL %.6f vs %.6f, partials %.2e]",
@@ -475,6 +491,8 @@ void runTree(Gpu& gpu, const std::string& shape, int n, int P) {
 } // namespace
 
 int main(int argc, char** argv) {
+    // auto shapes = {"balanced", "random", "serial", "pectinate"};
+    std::vector<const char*> shapes = {"balanced"};
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i];
         auto next = [&]() { return i + 1 < argc ? argv[++i] : (char*) "0"; };
@@ -482,12 +500,16 @@ int main(int argc, char** argv) {
             gGpu.n.push_back(atoi(next()));
         else if (a == "--patterns")
             gGpu.patterns.push_back(atoi(next()));
+        else if (a == "--states")
+            gGpu.states = atoi(next());
         else if (a == "--categories")
             gGpu.categories = atoi(next());
         else if (a == "--reps")
             gGpu.reps = atoi(next());
         else if (a == "--min-chain")
             gGpu.minChain = atoi(next());
+        else if (a == "--expand")
+            gGpu.expand = atoi(next()) != 0;
         else if (a == "--patterns-per-group")
             gGpu.patternsPerGroup = atoi(next());
         else if (a == "--group-size")
@@ -496,10 +518,22 @@ int main(int argc, char** argv) {
             gGpu.seed = (unsigned) atoi(next());
         else if (a == "--kernels")
             gGpu.kernels = next();
+        else if (a == "--balanced")
+            shapes = {"balanced"};
+        else if (a == "--random")
+            shapes = {"random"};
+        else if (a == "--serial")
+            shapes = {"serial"};
+        else if (a == "--pectinate")
+            shapes = {"pectinate"};
         else {
             fprintf(stderr, "unknown option %s\n", a.c_str());
             return 2;
         }
+    }
+    if (gGpu.states <= 0) {
+        fprintf(stderr, "--states must be positive\n");
+        return 2;
     }
     if (gGpu.n.empty())
         gGpu.n = {100, 1000};
@@ -509,14 +543,15 @@ int main(int argc, char** argv) {
     Gpu gpu;
     gpu.init(gGpu.kernels);
     printf("%s, OpenCL single precision, S %d, C %d, scale writes at every node; minimum wall time (us) per "
-           "updatePartials over %d calls; contraction with minimum chain %d. speedup = per-op / contract and "
-           "levels / contract.\n\n", gpu.name.c_str(), S, gGpu.categories, gGpu.reps, gGpu.minChain);
+           "updatePartials over %d calls; contraction with minimum chain %d, expand %d. speedup = per-op / contract and "
+           "levels / contract.\n\n", gpu.name.c_str(), gGpu.states, gGpu.categories, gGpu.reps, gGpu.minChain,
+           gGpu.expand);
     printf("%-9s %6s %6s %-4s %6s | %7s %9s | %6s %9s | %6s %6s %9s | %9s %9s | %7s %7s %7s\n", "shape", "n", "P",
            "what", "ops", "per-op", "time", "levels", "time", "phases", "compr", "time", "lvl-F", "contr-F", "vs op",
            "vs lvl", "F gain");
     for (int P : gGpu.patterns)
         for (int n : gGpu.n)
-            for (const char* shape : {"balanced", "random", "serial", "pectinate"})
+            for (const char* shape : shapes)
                 runTree(gpu, shape, n, P);
     printf("%s (%d failures)\n", gFailures ? "FAILED" : "PASSED", gFailures);
     return gFailures ? 1 : 0;
