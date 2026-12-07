@@ -474,7 +474,7 @@ void runTree(Gpu& gpu, const std::string& shape, int n, int P) {
                 contractNodes.push_back(nodes[u]);
         const Plan plans[3] = {planPerOp(pr, ops, count), planFromSchedule(pr, levels),
                                planFromSchedule(pr, contract)};
-        printf("%-9s %6d %6d %8.2f %8.2f %-4s %6d |", shape.c_str(), n, P, depthLogRatio,
+        printf("%-9s \t %6d %6d %8.2f %8.2f   %-4s %6d \t|", shape.c_str(), n, P, depthLogRatio,
                effectiveDepthLogRatio, which == 0 ? "full" : "path", count);
         double times[5];
         bool ok = true;
@@ -520,7 +520,7 @@ void runTree(Gpu& gpu, const std::string& shape, int n, int P) {
 
 int main(int argc, char** argv) {
     // auto shapes = {"balanced", "random", "serial", "pectinate"};
-    std::vector<const char*> shapes = {"balanced"};
+    std::vector<const char*> shapes = {"balanced", "biased-random", "pectinate"};
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i];
         auto next = [&]() { return i + 1 < argc ? argv[++i] : (char*) "0"; };
@@ -586,9 +586,9 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (gGpu.n.empty())
-        gGpu.n = {100, 1000};
+        gGpu.n = {1000, 10000};
     if (gGpu.patterns.empty())
-        gGpu.patterns = {100, 1000};
+        gGpu.patterns = {10, 100, 1000};
     gRng.seed(gGpu.seed);
     Gpu gpu;
     gpu.init(gGpu.kernels);
@@ -599,7 +599,7 @@ int main(int argc, char** argv) {
            "speedup = per-op / contract and "
            "levels / contract.\n\n", gpu.name.c_str(), gGpu.states, gGpu.categories, gGpu.reps, gGpu.minChain,
            gGpu.minDepthLogRatio, gGpu.maxCompressionsPerPhaseSaved, gGpu.expand, gGpu.partial, gGpu.bias);
-    printf("%-9s %6s %6s %8s %8s %-4s %6s | %7s %9s | %6s %9s | %6s %6s %6s %8s %9s | %9s %9s | %7s %7s %7s\n",
+    printf("%-9s \t %6s %6s %8s %8s %-4s %6s | %7s %9s | %6s %9s | %6s %6s %6s %8s %9s | %9s %9s | %7s %7s %7s\n",
            "shape", "n", "P", "start-ratio", "eff-start", "what", "ops", "per-op", "time", "levels", "time",
            "phases", "compr", "dPhase", "comp/dPhase", "time", "lvl-F", "contr-F", "vs op", "vs lvl", "F gain");
     for (int P : gGpu.patterns)
